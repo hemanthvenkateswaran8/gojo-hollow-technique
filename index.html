@@ -46,7 +46,11 @@
             <span>Together threshold <output id="together-val">0.25</output></span>
             <input id="together-range" type="range" min="0.10" max="0.40" step="0.01" value="0.25" />
           </label>
-          <p class="hint">Distance between fingertips 8 &amp; 12, divided by palm size (0→9).</p>
+          <label>
+            <span>Throw sensitivity <output id="throw-val">4.0</output></span>
+            <input id="throw-range" type="range" min="1.5" max="10.0" step="0.5" value="4.0" />
+          </label>
+          <p class="hint">Fingertip distance 8↔12 divided by palm size (0→9). Throw sensitivity is the hand speed (palm widths/sec) needed to release the purple; opening your fingers wide also throws it.</p>
         </div>
       </div>
 
@@ -55,10 +59,11 @@
         <div class="card">
           <div class="sigil" aria-hidden="true"></div>
           <h1>Hollow Fusion</h1>
-          <p class="subtitle">Red and blue energy, fused in your hands.</p>
+          <p class="subtitle">Red + blue into Hollow Purple, released by your throw.</p>
           <p class="instructions">
-            Hold one hand in view with your index and middle fingers raised in a V.
-            Bring the two fingertips together to trigger the sequence.
+            Hold one hand with your index (red) and middle (blue) fingers in a V.
+            Bring the fingertips together to form purple at your fingers, hold it there,
+            then swing your hand to throw the purple toward where you want it to blast.
           </p>
           <div id="loader" class="loader hidden" role="status">
             <span class="spinner"></span>

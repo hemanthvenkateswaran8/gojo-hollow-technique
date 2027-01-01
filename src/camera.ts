@@ -25,6 +25,16 @@ export class CameraError extends Error {
   }
 }
 
+/** Returns a clear explanation when the page is not in a camera-enabled secure context. */
+export function cameraSecurityMessage(): string | null {
+  if (window.isSecureContext && navigator.mediaDevices && typeof navigator.mediaDevices.getUserMedia === 'function') return null;
+  const host = location.hostname;
+  if (location.protocol === 'http:' && !['localhost', '127.0.0.1', '[::1]'].includes(host)) {
+    return `Camera access is blocked on plain HTTP (${location.host}). Run "npm run share" for a publicly trusted https:// URL, or open this app on http://localhost:5173/.`;
+  }
+  return 'Camera access requires a secure HTTPS (or localhost) connection. Make sure camera permission is enabled in your browser settings.';
+}
+
 function explainCameraError(err: unknown): string {
   if (err instanceof CameraError) return err.message;
   const name = err instanceof DOMException ? err.name : '';
@@ -41,7 +51,7 @@ function explainCameraError(err: unknown): string {
     case 'OverconstrainedError':
       return 'This camera does not support the requested settings.';
     case 'SecurityError':
-      return 'Camera access requires HTTPS (or localhost).';
+      return cameraSecurityMessage() ?? 'Camera access requires HTTPS (or localhost).';
     default:
       return 'Could not start the camera. Please try again or use a different browser.';
   }
@@ -252,8 +262,8 @@ export class CameraController {
   }
 
   private async open(constraints: MediaStreamConstraints, timeoutMs?: number): Promise<MediaStream> {
-    if (!navigator.mediaDevices?.getUserMedia) {
-      throw new CameraError('This browser does not support camera access.');
+    if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function') {
+      throw new CameraError(cameraSecurityMessage() ?? 'This browser does not support camera access.');
     }
     if (timeoutMs === undefined) {
       return navigator.mediaDevices.getUserMedia(constraints);

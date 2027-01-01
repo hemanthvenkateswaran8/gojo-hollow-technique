@@ -1,5 +1,6 @@
-import { CameraController } from './camera';
+import { CameraController, cameraSecurityMessage } from './camera';
 import { EffectEngine } from './effects/EffectEngine';
+import { EyeTracker } from './eyes';
 import { FrameMapping } from './geometry';
 import { FusionSequence } from './sequence';
 import { HandTracker } from './tracking';
@@ -28,11 +29,14 @@ const settingsBtn = el<HTMLButtonElement>('settings-btn');
 const settings = el<HTMLDivElement>('settings');
 const apartRange = el<HTMLInputElement>('apart-range');
 const togetherRange = el<HTMLInputElement>('together-range');
+const throwRange = el<HTMLInputElement>('throw-range');
 const apartVal = el<HTMLOutputElement>('apart-val');
 const togetherVal = el<HTMLOutputElement>('together-val');
+const throwVal = el<HTMLOutputElement>('throw-val');
 
 const camera = new CameraController(video);
 const tracker = new HandTracker();
+const eyeTracker = new EyeTracker();
 const sequence = new FusionSequence();
 const mapping = new FrameMapping();
 
@@ -47,6 +51,7 @@ let fpsEma = 60;
 let qualityTimer = 0;
 let goodWindows = 0;
 let toastTimer = 0;
+let sixEyesAnnounced = false;
 
 function showToast(message: string): void {
   toast.textContent = message;
@@ -98,11 +103,17 @@ function setStatus(label: string, mode: 'idle' | 'locked' | 'firing'): void {
 startBtn.addEventListener('click', async () => {
   clearError();
   startBtn.disabled = true;
+  const insecure = cameraSecurityMessage();
+  if (insecure) {
+    showError(insecure);
+    startBtn.disabled = false;
+    return;
+  }
   showLoader('Starting camera…');
   try {
     await camera.start({ facing: 'environment' });
-    showLoader('Loading hand tracking…');
-    await tracker.init();
+    showLoader('Loading hand & eye tracking…');
+    await Promise.all([tracker.init(), eyeTracker.init()]);
     engine = new EffectEngine(canvas, video);
     applySize();
     overlay.classList.add('hidden');
@@ -115,7 +126,7 @@ startBtn.addEventListener('click', async () => {
     lastPerf = performance.now();
     if (import.meta.env.DEV) {
       (window as unknown as Record<string, unknown>).__hollow = {
-        camera, tracker, sequence, mapping, get engine() { return engine; },
+        camera, tracker, eyeTracker, sequence, mapping, get engine() { return engine; },
       };
     }
     requestAnimationFrame(loop);
@@ -132,7 +143,9 @@ flipBtn.addEventListener('click', async () => {
   try {
     const result = await camera.switchCamera();
     tracker.reset();
+    eyeTracker.reset();
     sequence.reset();
+    sixEyesAnnounced = false;
     flipBtn.title = `Switch camera (${camera.label})`;
     if (result.count > 1 && camera.currentIndex >= 0) {
       showToast(`Camera ${camera.currentIndex + 1}/${result.count}: ${camera.label}`);
@@ -168,6 +181,12 @@ togetherRange.addEventListener('input', () => {
   togetherVal.textContent = v.toFixed(2);
 });
 
+throwRange.addEventListener('input', () => {
+  const v = Number(throwRange.value);
+  sequence.throwSpeed = v;
+  throwVal.textContent = v.toFixed(1);
+});
+
 window.addEventListener('resize', applySize);
 document.addEventListener('visibilitychange', () => {
   lastPerf = performance.now();
@@ -189,9 +208,16 @@ function loop(now: number): void {
     camera.videoHeight,
     camera.mirrored,
   );
+  sequence.screenAspect = mapping.screenAspect;
   const hand = tracker.update(video, camera.timestamp, mapping);
+  const eyes = eyeTracker.update(video, camera.timestamp, mapping, dt);
   const seq = sequence.update(dt, hand);
-  engine.render(dt, seq, hand, mapping);
+  engine.render(dt, seq, hand, eyes, mapping);
+
+  if (eyes.present && !sixEyesAnnounced) {
+    sixEyesAnnounced = true;
+    showToast('Six Eyes detected');
+  }
 
   // Telemetry & adaptive effect resolution.
   const instFps = 1 / Math.max(0.001, dt);
@@ -217,10 +243,18 @@ function loop(now: number): void {
   }
 
   if (seq.phase === 'charge') {
-    if (!hand.present) setStatus('Show your hand', 'idle');
+    if (!hand.present) setStatus(eyes.present ? 'Six Eyes active — show your hand' : 'Show your hand', 'idle');
     else if (seq.armed) setStatus('Bring fingers together', 'locked');
     else setStatus('Spread index & middle in a V', 'idle');
+  } else if (seq.phase === 'form') {
+    setStatus('Fusing red + blue into purple', 'locked');
+  } else if (seq.phase === 'hold') {
+    setStatus('Purple ready — throw your hand', 'locked');
+  } else if (seq.phase === 'launch') {
+    setStatus('Hollow Purple — thrown', 'firing');
+  } else if (seq.phase === 'blast') {
+    setStatus('Hollow Purple — blast', 'firing');
   } else {
-    setStatus(seq.phase[0].toUpperCase() + seq.phase.slice(1), 'firing');
+    setStatus('Fading', 'firing');
   }
 }

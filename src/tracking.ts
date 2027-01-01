@@ -8,10 +8,26 @@ export interface HandState {
   middleTip: Vec2;
   indexBase: Vec2;
   middleBase: Vec2;
+  wrist: Vec2;
+  /** Midpoint of the two fingertips — where red + blue meet and purple forms. */
+  fusionPoint: Vec2;
+  /** Smoothed velocity of the fusion point, in world units per second. */
+  velocity: Vec2;
+  speed: number;
+  /** Speed normalised by palm size (palm widths per second), so it works at any distance. */
+  normalizedSpeed: number;
   palmSize: number;
   /** fingertip distance (8↔12) divided by palm size (0↔9). */
   ratio: number;
 }
+
+interface MotionSample {
+  x: number;
+  y: number;
+  t: number;
+}
+
+const MOTION_WINDOW_MS = 110;
 
 const base = import.meta.env.BASE_URL;
 const WASM_BASE = `${base}mediapipe/wasm`;
@@ -24,6 +40,9 @@ export class HandTracker {
   private lastDetectPerf = 0;
   private lastSeenPerf = 0;
   private lastRaw: NormalizedLandmark[] | null = null;
+  private motion: MotionSample[] = [];
+  private velocity: Vec2 = { x: 0, y: 0 };
+  private speed = 0;
 
   private readonly indexTipFilter = new OneEuroVec2(1.5, 0.05);
   private readonly middleTipFilter = new OneEuroVec2(1.5, 0.05);
@@ -37,6 +56,11 @@ export class HandTracker {
     middleTip: { x: 0, y: 0 },
     indexBase: { x: 0, y: 0 },
     middleBase: { x: 0, y: 0 },
+    wrist: { x: 0, y: 0 },
+    fusionPoint: { x: 0, y: 0 },
+    velocity: { x: 0, y: 0 },
+    speed: 0,
+    normalizedSpeed: 0,
     palmSize: 0.12,
     ratio: 1,
   };
@@ -101,7 +125,40 @@ export class HandTracker {
       this.lastRaw = null;
       this.state.present = false;
     }
+
+    if (this.state.present) {
+      this.trackMotion(this.state.fusionPoint, now);
+    } else {
+      this.clearMotion();
+    }
     return this.state;
+  }
+
+  /** Short-window net displacement gives a jitter-resistant throw velocity. */
+  private trackMotion(point: Vec2, now: number): void {
+    this.motion.push({ x: point.x, y: point.y, t: now });
+    while (this.motion.length > 2 && now - this.motion[0].t > MOTION_WINDOW_MS) {
+      this.motion.shift();
+    }
+    const first = this.motion[0];
+    const last = this.motion[this.motion.length - 1];
+    const dt = (last.t - first.t) / 1000;
+    if (dt < 0.025) return;
+    const vx = (last.x - first.x) / dt;
+    const vy = (last.y - first.y) / dt;
+    const smooth = 0.6;
+    this.velocity.x += (vx - this.velocity.x) * smooth;
+    this.velocity.y += (vy - this.velocity.y) * smooth;
+    this.speed = Math.hypot(this.velocity.x, this.velocity.y);
+  }
+
+  private clearMotion(): void {
+    this.motion.length = 0;
+    this.velocity = { x: 0, y: 0 };
+    this.speed = 0;
+    this.state.velocity = { x: 0, y: 0 };
+    this.state.speed = 0;
+    this.state.normalizedSpeed = 0;
   }
 
   private async switchToCpu(): Promise<void> {
@@ -146,10 +203,18 @@ export class HandTracker {
     this.state.middleTip = this.middleTipFilter.filter(middleTip, elapsed);
     this.state.indexBase = this.indexBaseFilter.filter(indexBase, elapsed);
     this.state.middleBase = this.middleBaseFilter.filter(middleBase, elapsed);
+    this.state.wrist = wrist;
+    this.state.fusionPoint = {
+      x: (this.state.indexTip.x + this.state.middleTip.x) * 0.5,
+      y: (this.state.indexTip.y + this.state.middleTip.y) * 0.5,
+    };
 
     const rawPalm = dist(wrist, middleBase);
     this.state.palmSize = Math.max(0.02, this.palmFilter.filter(rawPalm, elapsed));
     this.state.ratio = dist(this.state.indexTip, this.state.middleTip) / this.state.palmSize;
+    this.state.velocity = { x: this.velocity.x, y: this.velocity.y };
+    this.state.speed = this.speed;
+    this.state.normalizedSpeed = this.speed / this.state.palmSize;
     this.state.present = true;
   }
 
@@ -160,6 +225,7 @@ export class HandTracker {
     this.lastDetectTs = -1;
     this.lastAppliedPerf = 0;
     this.state.present = false;
+    this.clearMotion();
     this.indexTipFilter.reset();
     this.middleTipFilter.reset();
     this.indexBaseFilter.reset();

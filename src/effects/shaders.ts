@@ -1,5 +1,3 @@
-import * as THREE from 'three';
-
 const NOISE = /* glsl */ `
 float hash21(vec2 p) {
   p = fract(p * vec2(123.34, 456.21));
@@ -37,27 +35,18 @@ void main() {
 }
 `;
 
-/** Video backdrop with purple room spill, heat distortion, desaturation & motion blur. */
+/**
+ * Clean, normal camera backdrop. No tint, wash, desaturation, blur or shine —
+ * every object in the room stays true to the camera feed. Only shake is applied
+ * at the moment of the purple blast.
+ */
 export const BACKGROUND_FRAG = /* glsl */ `
-${NOISE}
 uniform sampler2D uVideo;
 uniform vec2 uResolution;
 uniform float uVideoAspect;
 uniform float uScreenAspect;
 uniform float uMirror;
 uniform vec2 uShake;
-uniform float uPurpleTint;
-uniform float uPurpleSpill;
-uniform vec2 uPurpleCenter;
-uniform float uPurpleRadius;
-uniform float uDesaturate;
-uniform float uMotionBlur;
-uniform vec2 uBlurDir;
-uniform vec2 uHeatCenter;
-uniform float uHeatRadius;
-uniform float uHeatStrength;
-uniform float uTime;
-uniform float uExposure;
 
 vec2 screenToVideoUv(vec2 world) {
   float s = max(uScreenAspect / uVideoAspect, 1.0);
@@ -72,46 +61,8 @@ void main() {
     (gl_FragCoord.x / uResolution.x - 0.5) * uScreenAspect,
     gl_FragCoord.y / uResolution.y - 0.5
   ) - uShake;
-
-  // Heat refraction around the energy sphere.
-  vec2 d = world - uHeatCenter;
-  float r = length(d);
-  float heatMask = smoothstep(uHeatRadius, 0.0, r) * uHeatStrength;
-  float shimmer = fbm(world * 26.0 - vec2(0.0, uTime * 5.0)) - 0.5;
-  float shimmer2 = fbm(world * 19.0 + vec2(uTime * 3.7, 0.0)) - 0.5;
-  world += normalize(d + vec2(1e-5)) * shimmer * 0.032 * heatMask;
-  world += vec2(-d.y, d.x) * shimmer2 * 0.09 * heatMask;
-
-  float s = max(uScreenAspect / uVideoAspect, 1.0);
-  float mirrorSign = uMirror > 0.5 ? -1.0 : 1.0;
   vec2 uv = screenToVideoUv(world);
-
-  vec3 col = texture2D(uVideo, clamp(uv, 0.001, 0.999)).rgb;
-
-  // Directional motion blur on impact.
-  if (uMotionBlur > 0.0005) {
-    vec2 stepUv = vec2(mirrorSign, 1.0) * uBlurDir / vec2(uVideoAspect * s, s) * uMotionBlur;
-    vec3 acc = col;
-    for (int i = 1; i <= 4; i++) {
-      float w = 1.0 - float(i) / 5.0;
-      acc += texture2D(uVideo, clamp(uv + stepUv * float(i), 0.001, 0.999)).rgb * w;
-      acc += texture2D(uVideo, clamp(uv - stepUv * float(i), 0.001, 0.999)).rgb * w;
-    }
-    col = acc / 5.0;
-  }
-
-  // Purple light spilled onto the hand and room.
-  float handGlow = exp(-dot(d, d) / max(1e-5, uPurpleRadius * uPurpleRadius));
-  float wash = clamp(uPurpleTint + handGlow * uPurpleSpill, 0.0, 1.0);
-  float luma = dot(col, vec3(0.299, 0.587, 0.114));
-  vec3 lit = col * vec3(0.84, 0.56, 1.32) + vec3(0.16, 0.025, 0.30) * (0.35 + luma);
-  col = mix(col, lit, wash);
-
-  // Brief desaturation before/around the impact burst.
-  col = mix(col, vec3(luma) * vec3(0.98, 0.94, 1.04), uDesaturate);
-  col *= uExposure;
-
-  gl_FragColor = vec4(col, 1.0);
+  gl_FragColor = vec4(texture2D(uVideo, clamp(uv, 0.001, 0.999)).rgb, 1.0);
 }
 `;
 
@@ -137,14 +88,119 @@ void main() {
 
   float shell = smoothstep(edge + 0.16, edge * 0.45, r) * (0.75 + 0.55 * n);
   float halo = exp(-r * 3.1) * 0.62;
-  float core = exp(-pow(r / max(0.04, uCoreSize), 2.0)) * 3.2;
+  float core = exp(-pow(r / max(0.04, uCoreSize), 2.0)) * 2.2;
   float wisps = pow(max(0.0, sin(a * 7.0 + n * 8.0 - uTime * 5.0)), 3.0)
               * smoothstep(1.0, 0.25, r) * 0.85;
 
-  vec3 col = uColor * (shell * 1.9 + halo * 0.9 + wisps * 1.1) * flicker;
-  col += vec3(1.0, 0.97, 1.0) * core * 1.35;
+  vec3 col = uColor * (shell * 1.4 + halo * 0.6 + wisps * 0.8) * flicker;
+  col += vec3(1.0, 0.97, 1.0) * core * 1.0;
   float fade = smoothstep(1.0, 0.7, r);
   gl_FragColor = vec4(col * uIntensity * fade, 1.0);
+}
+`;
+
+/**
+ * Six Eyes: crystalline ice-blue iris, luminous blue reflections, sharp
+ * electric-blue lash rim and a tight local glow. Additive, clipped to the eye.
+ */
+export const SIX_EYES_FRAG = /* glsl */ `
+${NOISE}
+uniform float uTime;
+uniform float uIntensity;
+uniform float uOpenness;
+uniform float uEyeWidth;
+uniform float uEyeHeight;
+uniform vec2 uIrisOffset;
+uniform float uIrisRadius;
+varying vec2 vUv;
+
+void main() {
+  // Local coordinates in world units (the quad is rotated with the eye).
+  vec2 p = (vUv - 0.5) * vec2(uEyeWidth * 1.65, uEyeHeight * 2.6);
+  float hw = max(0.004, uEyeWidth * 0.5);
+  float hh = max(0.002, uEyeHeight * 0.5);
+  float nx = p.x / hw;
+  if (abs(nx) > 1.08) discard;
+
+  // Almond eyelid opening: lids pinch toward the two corners.
+  float lid = hh * pow(max(0.0, 1.0 - nx * nx), 0.72);
+  float eyeMask = smoothstep(1.08, 0.84, abs(p.y) / max(lid, 1e-5))
+                * smoothstep(1.04, 0.92, abs(nx));
+
+  // Iris in eye-local space, clipped by the eyelids.
+  vec2 ip = p - uIrisOffset;
+  float ir = length(ip) / max(uIrisRadius, 0.001);
+  float ia = atan(ip.y, ip.x);
+  float n = fbm(vec2(ia * 4.5 + uTime * 0.35, ir * 5.5 - uTime * 0.5));
+
+  // Crystalline radial facets, fine iris fibres and concentric catch-rings.
+  float fibres = pow(max(0.0, sin(ia * 46.0 + n * 9.0)), 3.0);
+  float crystal = pow(max(0.0, sin(ia * 22.0 + floor(ir * 5.0) * 1.4 + n * 5.0)), 6.0);
+  float facets = smoothstep(0.35, 0.95, n) * (0.4 + 0.6 * fibres);
+  float limbal = exp(-pow((ir - 0.94) / 0.09, 2.0));
+  float corona = exp(-pow((ir - 1.02) / 0.30, 2.0));
+  float pupil = smoothstep(0.32, 0.18, ir);
+  float irisMask = smoothstep(1.06, 0.88, ir) * eyeMask;
+
+  vec3 deepBlue = vec3(0.05, 0.34, 1.0);
+  vec3 iceBlue = vec3(0.34, 0.86, 1.0);
+  vec3 whiteBlue = vec3(0.88, 0.98, 1.0);
+  vec3 irisCol = mix(deepBlue, iceBlue, clamp(fibres * 0.75 + facets * 0.85, 0.0, 1.0));
+  irisCol += whiteBlue * crystal * 0.85;
+  irisCol += iceBlue * (limbal * 0.9 + corona * 0.65);
+  irisCol *= 1.0 - pupil * 0.68;
+
+  // Two sharp luminous reflections on the cornea.
+  vec2 g1 = ip - uIrisRadius * vec2(-0.34, 0.38);
+  float glint1 = exp(-dot(g1, g1) / max(1e-6, pow(uIrisRadius * 0.22, 2.0)));
+  vec2 g2 = ip - uIrisRadius * vec2(0.36, -0.28);
+  float glint2 = exp(-dot(g2, g2) / max(1e-6, pow(uIrisRadius * 0.13, 2.0)));
+
+  // Faint icy luminosity across the sclera.
+  float sclera = eyeMask * (1.0 - smoothstep(0.95, 1.10, ir)) * 0.20;
+
+  // Detailed electric-blue lash line with crackling energy.
+  float lidEdge = exp(-pow((abs(p.y) - lid) / max(hh * 0.16, 0.0007), 2.0))
+                * smoothstep(1.02, 0.85, abs(nx));
+  float upper = lidEdge * smoothstep(-hh * 0.15, hh * 0.35, p.y);
+  float lashes = pow(max(0.0, sin(nx * 34.0 + n * 4.0)), 5.0) * upper;
+  float crackle = vnoise(vec2(nx * 16.0 + uTime * 3.5, p.y * 180.0));
+
+  vec3 col = irisCol * irisMask * 1.55
+           + iceBlue * sclera
+           + whiteBlue * (glint1 * 1.5 + glint2 * 0.9) * irisMask
+           + mix(iceBlue, whiteBlue, 0.45) * (upper * 1.25 + lashes * 1.1 + lidEdge * 0.30)
+             * (0.7 + 0.5 * crackle);
+
+  // Tight electric-blue aura just around the eye.
+  float halo = exp(-dot(p, p) / max(1e-6, hw * hw * 0.85)) * 0.24;
+  col += deepBlue * halo;
+
+  float blink = smoothstep(0.07, 0.24, uOpenness);
+  float flicker = 0.94 + 0.06 * sin(uTime * 13.0);
+  gl_FragColor = vec4(col * uIntensity * blink * flicker, 1.0);
+}
+`;
+
+/** Ethereal electric-blue cursed-energy aura swirling around the face. Additive. */
+export const EYE_AURA_FRAG = /* glsl */ `
+${NOISE}
+uniform float uTime;
+uniform float uIntensity;
+varying vec2 vUv;
+
+void main() {
+  vec2 p = (vUv - 0.5) * 2.0;
+  float r = length(p);
+  if (r > 1.0) discard;
+  float a = atan(p.y, p.x);
+  float n = fbm(vec2(a * 3.0 + uTime * 0.35, r * 5.0 - uTime * 0.55));
+  float wisps = pow(max(0.0, sin(a * 7.0 + n * 6.0 - uTime * 1.3)), 4.0);
+  float halo = exp(-r * r * 3.4) * (0.30 + 0.45 * n);
+  float arc = exp(-pow((r - 0.60 - 0.05 * sin(a * 5.0 + uTime)) / 0.10, 2.0)) * wisps;
+  vec3 col = mix(vec3(0.05, 0.34, 1.0), vec3(0.42, 0.90, 1.0), wisps)
+           * (halo * 0.55 + arc * 0.95);
+  gl_FragColor = vec4(col * uIntensity * smoothstep(1.0, 0.75, r), 1.0);
 }
 `;
 
@@ -194,7 +250,7 @@ void main() {
   float x = (vUv.x - 0.5) * 2.0;
   float body = pow(max(0.0, 1.0 - abs(x)), 1.7);
   float core = exp(-x * x * 14.0);
-  vec3 col = vColor * body * 1.65 + vec3(1.0, 0.95, 1.0) * core * 0.85;
+  vec3 col = vColor * body * 1.2 + vec3(1.0, 0.95, 1.0) * core * 0.55;
   gl_FragColor = vec4(col * vAlpha, 1.0);
 }
 `;
@@ -302,13 +358,14 @@ void main() {
   float a = atan(p.y, p.x);
   float rays = pow(max(0.0, sin(a * 14.0 + fbm(vec2(a * 3.0, uTime)) * 5.0)), 5.0);
   float spikes = pow(max(0.0, sin(a * 29.0 - uTime * 1.4)), 11.0);
-  float reach = mix(0.45, 1.25, smoothstep(0.0, 0.35, uProgress));
-  float rayMask = (rays * 1.3 + spikes * 0.9) * exp(-r / reach) * smoothstep(0.02, 0.12, r);
-  float core = exp(-pow(r / mix(0.18, 0.55, uProgress), 2.0)) * 2.4;
-  float cloud = fbm(p * 4.0 - vec2(0.0, uTime * 1.5)) * exp(-r * 2.0) * 0.9;
-  vec3 col = vec3(0.55, 0.22, 1.0) * (rayMask * 2.2 + cloud)
-           + vec3(0.88, 0.66, 1.0) * core;
-  col += vec3(1.0, 0.94, 1.0) * exp(-r * r * 20.0) * 1.6;
+  float reach = mix(0.14, 0.34, smoothstep(0.0, 0.35, uProgress));
+  float rayMask = (rays * 1.25 + spikes * 0.85) * exp(-r / reach)
+                * smoothstep(0.02, 0.12, r) * smoothstep(0.95, 0.2, r);
+  float core = exp(-pow(r / mix(0.10, 0.24, uProgress), 2.0)) * 1.5;
+  float cloud = fbm(p * 4.0 - vec2(0.0, uTime * 1.5)) * exp(-r * 7.0) * 0.6;
+  vec3 col = vec3(0.55, 0.22, 1.0) * (rayMask * 1.35 + cloud * 0.65)
+           + vec3(0.88, 0.66, 1.0) * core * 0.65;
+  col += vec3(1.0, 0.94, 1.0) * exp(-r * r * 20.0) * 0.9;
   gl_FragColor = vec4(col * uIntensity, 1.0);
 }
 `;
@@ -359,15 +416,16 @@ void main() {
 }
 `;
 
-/** Final film grain + subtle chromatic aberration + vignette pass. */
-export const FINAL_PASS_SHADER = {
+/**
+ * Composites the bloomed FX layer over the untouched camera feed.
+ * Only the three major technique colours (red, blue and purple) get a
+ * vibrance lift; the background keeps its normal colour and exposure.
+ */
+export const COMPOSITE_SHADER = {
   uniforms: {
     tDiffuse: { value: null },
-    uTime: { value: 0 },
-    uResolution: { value: new THREE.Vector2(1, 1) },
-    uGrain: { value: 0.045 },
-    uVignette: { value: 0.28 },
-    uChroma: { value: 0.0015 },
+    tFx: { value: null },
+    uHighlight: { value: 1.0 },
   },
   vertexShader: /* glsl */ `
     varying vec2 vUv;
@@ -377,27 +435,41 @@ export const FINAL_PASS_SHADER = {
     }
   `,
   fragmentShader: /* glsl */ `
-    ${NOISE}
     uniform sampler2D tDiffuse;
-    uniform float uTime;
-    uniform vec2 uResolution;
-    uniform float uGrain;
-    uniform float uVignette;
-    uniform float uChroma;
+    uniform sampler2D tFx;
+    uniform float uHighlight;
     varying vec2 vUv;
-    void main() {
-      vec2 fromCenter = vUv - 0.5;
-      float edge = dot(fromCenter, fromCenter);
-      vec2 shift = fromCenter * uChroma * (0.4 + edge * 3.0);
-      vec3 col;
-      col.r = texture2D(tDiffuse, clamp(vUv + shift, 0.0, 1.0)).r;
-      col.g = texture2D(tDiffuse, vUv).g;
-      col.b = texture2D(tDiffuse, clamp(vUv - shift, 0.0, 1.0)).b;
 
-      float grain = hash21(vUv * uResolution + fract(uTime * 31.7) * 137.0) - 0.5;
-      col += grain * uGrain;
-      col *= 1.0 - uVignette * edge * 1.6;
-      gl_FragColor = vec4(max(col, 0.0), 1.0);
+    // Gentle shoulder keeps bright energy saturated and stops large blasts
+    // from washing out the camera feed.
+    vec3 softShoulder(vec3 c) {
+      return (vec3(1.0) - exp(-c * 0.9)) * 0.78;
+    }
+
+    void main() {
+      vec3 camera = texture2D(tDiffuse, vUv).rgb;
+      vec3 fx = max(texture2D(tFx, vUv).rgb - vec3(0.02), vec3(0.0));
+      float strength = max(fx.r, max(fx.g, fx.b));
+
+      // Red, blue and purple all have red or blue above green; white-hot cores
+      // have near-zero chroma and stay neutral.
+      float mx = strength;
+      float mn = min(fx.r, min(fx.g, fx.b));
+      float chroma = mx - mn;
+      float majorHue = max(fx.r, fx.b) - fx.g;
+      float majorMask = smoothstep(0.015, 0.14, majorHue) * smoothstep(0.01, 0.10, chroma);
+
+      // Discard the faint wide halo so distant objects keep their exact camera
+      // colour/exposure; only strong local red/blue/purple energy and hot cores
+      // are added over the normal feed.
+      float gate = smoothstep(0.05, 0.24, strength);
+      float neutralCore = smoothstep(0.35, 0.85, strength);
+      fx *= gate * mix(0.12 + 0.88 * neutralCore, 1.0, majorMask);
+
+      vec3 vibrant = mix(vec3(mx), fx, 1.0 + 0.22 * uHighlight);
+      fx = mix(fx, vibrant, majorMask);
+
+      gl_FragColor = vec4(camera + softShoulder(fx), 1.0);
     }
   `,
 };

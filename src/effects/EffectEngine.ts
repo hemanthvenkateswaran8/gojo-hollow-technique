@@ -3,36 +3,43 @@ import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer
 import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
 import { ShaderPass } from 'three/examples/jsm/postprocessing/ShaderPass.js';
-import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
-import { clamp, lerp, smoothstep, type FrameMapping, type Vec2 } from '../geometry';
+import type { EyeState } from '../eyes';
+import { clamp, lerp, lerpVec, smoothstep, type FrameMapping, type Vec2 } from '../geometry';
 import type { SequenceSnapshot } from '../sequence';
 import type { HandState } from '../tracking';
 import { Ribbon } from './ribbon';
 import {
   BACKGROUND_FRAG,
   BURST_FRAG,
+  COMPOSITE_SHADER,
   DEBRIS_FRAG,
   DEBRIS_VERT,
   DISC_FRAG,
-  FINAL_PASS_SHADER,
-  FINGER_FRAG,
+  EYE_AURA_FRAG,
   FLASH_FRAG,
+  FINGER_FRAG,
   ORB_FRAG,
   QUAD_VERT,
   RING_FRAG,
+  SIX_EYES_FRAG,
   SPARK_FRAG,
   SPARK_VERT,
   VORTEX_FRAG,
 } from './shaders';
 
-const RED = new THREE.Color(1.0, 0.11, 0.18);
-const BLUE = new THREE.Color(0.15, 0.48, 1.0);
-const VIOLET = new THREE.Color(0.68, 0.28, 1.0);
-const WHITE_VIOLET = new THREE.Color(0.93, 0.84, 1.0);
+// The three major technique colours: Reversal Red, Lapse Blue, Hollow Purple,
+// plus the ice-blue Six Eyes palette.
+const RED = new THREE.Color(1.0, 0.10, 0.16);
+const BLUE = new THREE.Color(0.12, 0.44, 1.0);
+const VIOLET = new THREE.Color(0.66, 0.24, 1.0);
+const WHITE_VIOLET = new THREE.Color(0.93, 0.82, 1.0);
+const ICE_BLUE = new THREE.Color(0.30, 0.82, 1.0);
+const WHITE_BLUE = new THREE.Color(0.90, 0.98, 1.0);
 
 const TAU = Math.PI * 2;
 const MAX_SPARKS = 280;
 const MAX_DEBRIS = 72;
+const MAX_EYE_PARTICLES = 80;
 
 interface Spark {
   x: number;
@@ -52,6 +59,16 @@ interface Debris {
   vy: number;
   angle: number;
   spin: number;
+  size: number;
+  life: number;
+  maxLife: number;
+}
+
+interface EyeParticle {
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
   size: number;
   life: number;
   maxLife: number;
@@ -84,18 +101,21 @@ function u(v: number | THREE.Vector2 | THREE.Vector3 | THREE.Color | THREE.Textu
 
 export class EffectEngine {
   private readonly renderer: THREE.WebGLRenderer;
-  private readonly scene = new THREE.Scene();
   private readonly camera: THREE.OrthographicCamera;
-  private readonly composer: EffectComposer;
-  private readonly bloom: UnrealBloomPass;
-  private readonly finalPass: ShaderPass;
+  private readonly bgScene = new THREE.Scene();
+  private readonly fxScene = new THREE.Scene();
   private readonly fxGroup = new THREE.Group();
   private readonly videoTexture: THREE.VideoTexture;
+
+  private readonly fxComposer: EffectComposer;
+  private readonly mainComposer: EffectComposer;
+  private readonly bloom: UnrealBloomPass;
+  private readonly compositePass: ShaderPass;
 
   private readonly bgMaterial: THREE.ShaderMaterial;
   private readonly bgMesh: THREE.Mesh;
 
-  // Charge / orbit orbs & finger tint
+  // Charge / form orbs & finger tint (red + blue only)
   private readonly orbRed: THREE.Mesh;
   private readonly orbBlue: THREE.Mesh;
   private readonly fingerRed: THREE.Mesh;
@@ -103,7 +123,7 @@ export class EffectEngine {
   private readonly orbitTrailRed = new Ribbon(72, 4);
   private readonly orbitTrailBlue = new Ribbon(72, 4);
 
-  // Fusion / sphere / launch / impact
+  // Hollow Purple: form / hold / launch / blast
   private readonly flash: THREE.Mesh;
   private readonly vortex: THREE.Mesh;
   private readonly sphereCore: THREE.Mesh;
@@ -131,6 +151,19 @@ export class EffectEngine {
   private readonly debrisGeometry: THREE.BufferGeometry;
   private readonly debrisMesh: THREE.Mesh;
 
+  // Six Eyes: crystalline ice-blue irises, face aura & cursed-energy particles
+  private readonly eyeMeshes: THREE.Mesh[] = [];
+  private readonly faceAura: THREE.Mesh;
+  private readonly eyeParticles: EyeParticle[] = [];
+  private readonly eyeParticlePositions = new Float32Array(MAX_EYE_PARTICLES * 3);
+  private readonly eyeParticleSizes = new Float32Array(MAX_EYE_PARTICLES);
+  private readonly eyeParticleAlphas = new Float32Array(MAX_EYE_PARTICLES);
+  private readonly eyeParticleColors = new Float32Array(MAX_EYE_PARTICLES * 3);
+  private readonly eyeParticleGeometry: THREE.BufferGeometry;
+  private readonly eyeParticlePoints: THREE.Points;
+  private eyeEmitTimer = 0;
+  private eyeEmitCursor = 0;
+
   // Procedural lightning regeneration
   private lightningSeedTime = -1;
   private lightningOffsets: number[] = [];
@@ -150,16 +183,19 @@ export class EffectEngine {
       powerPreference: 'high-performance',
       preserveDrawingBuffer: false,
     });
-    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.05;
+    // No tone mapping on the camera: the video feed stays normal so every
+    // object in the room remains visible with its true colour and exposure.
+    this.renderer.toneMapping = THREE.NoToneMapping;
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
-    this.renderer.setClearColor(0x05020a, 1);
+    this.renderer.setClearColor(0x000000, 1);
 
     this.camera = new THREE.OrthographicCamera(-0.28, 0.28, 0.5, -0.5, -10, 10);
     this.camera.position.z = 2;
 
+    // Video frames are already display-referred sRGB; pass them through as-is so
+    // the camera feed is reproduced exactly (no extra tone map or gamma pass).
     this.videoTexture = new THREE.VideoTexture(video);
-    this.videoTexture.colorSpace = THREE.SRGBColorSpace;
+    this.videoTexture.colorSpace = THREE.NoColorSpace;
     this.videoTexture.minFilter = THREE.LinearFilter;
     this.videoTexture.magFilter = THREE.LinearFilter;
     this.videoTexture.generateMipmaps = false;
@@ -172,18 +208,6 @@ export class EffectEngine {
         uScreenAspect: u(9 / 16),
         uMirror: u(0),
         uShake: u(new THREE.Vector2()),
-        uPurpleTint: u(0),
-        uPurpleSpill: u(0),
-        uPurpleCenter: u(new THREE.Vector2()),
-        uPurpleRadius: u(0.4),
-        uDesaturate: u(0),
-        uMotionBlur: u(0),
-        uBlurDir: u(new THREE.Vector2(-0.7, 0.7)),
-        uHeatCenter: u(new THREE.Vector2()),
-        uHeatRadius: u(0.22),
-        uHeatStrength: u(0),
-        uTime: u(0),
-        uExposure: u(1),
       },
       vertexShader: QUAD_VERT,
       fragmentShader: BACKGROUND_FRAG,
@@ -195,18 +219,18 @@ export class EffectEngine {
     this.bgMesh.position.z = -2;
     this.bgMesh.renderOrder = -10;
     this.bgMesh.frustumCulled = false;
-    this.scene.add(this.bgMesh);
-    this.scene.add(this.fxGroup);
+    this.bgScene.add(this.bgMesh);
+    this.fxScene.add(this.fxGroup);
 
-    // Orbs and finger glows
+    // Orbs and finger glows (only the two major colours before fusion)
     this.orbRed = createQuad(
       ORB_FRAG,
-      { uColor: u(RED), uTime: u(0), uIntensity: u(0), uSeed: u(0.7), uCoreSize: u(0.18) },
+      { uColor: u(RED), uTime: u(0), uIntensity: u(0), uSeed: u(0.7), uCoreSize: u(0.21) },
       6,
     );
     this.orbBlue = createQuad(
       ORB_FRAG,
-      { uColor: u(BLUE), uTime: u(0), uIntensity: u(0), uSeed: u(4.3), uCoreSize: u(0.18) },
+      { uColor: u(BLUE), uTime: u(0), uIntensity: u(0), uSeed: u(4.3), uCoreSize: u(0.21) },
       6,
     );
     this.fingerRed = createQuad(
@@ -220,7 +244,7 @@ export class EffectEngine {
       3,
     );
 
-    // Fusion flash, vortex, sphere and burst
+    // Hollow Purple
     this.flash = createQuad(
       FLASH_FRAG,
       { uIntensity: u(0), uRadius: u(1.6) },
@@ -233,7 +257,7 @@ export class EffectEngine {
     );
     this.sphereCore = createQuad(
       ORB_FRAG,
-      { uColor: u(VIOLET), uTime: u(0), uIntensity: u(0), uSeed: u(2.2), uCoreSize: u(0.26) },
+      { uColor: u(VIOLET), uTime: u(0), uIntensity: u(0), uSeed: u(2.2), uCoreSize: u(0.24) },
       7,
     );
     this.disc = createQuad(
@@ -309,10 +333,53 @@ export class EffectEngine {
     this.debrisMesh.renderOrder = 2;
     this.debrisMesh.visible = false;
 
+    // Six Eyes: two glowing crystalline irises + electric-blue face aura.
+    for (let i = 0; i < 2; i++) {
+      const eye = createQuad(
+        SIX_EYES_FRAG,
+        {
+          uTime: u(0),
+          uIntensity: u(0),
+          uOpenness: u(0.5),
+          uEyeWidth: u(0.05),
+          uEyeHeight: u(0.022),
+          uIrisOffset: u(new THREE.Vector2()),
+          uIrisRadius: u(0.012),
+        },
+        9,
+      );
+      this.eyeMeshes.push(eye);
+    }
+    this.faceAura = createQuad(EYE_AURA_FRAG, { uTime: u(0), uIntensity: u(0) }, 4);
+
+    for (let i = 0; i < MAX_EYE_PARTICLES; i++) {
+      this.eyeParticles.push({ x: 0, y: 0, vx: 0, vy: 0, size: 0, life: 0, maxLife: 1 });
+      this.eyeParticleAlphas[i] = 0;
+      this.eyeParticleSizes[i] = 0;
+    }
+    this.eyeParticleGeometry = new THREE.BufferGeometry();
+    this.eyeParticleGeometry.setAttribute('position', new THREE.BufferAttribute(this.eyeParticlePositions, 3));
+    this.eyeParticleGeometry.setAttribute('aSize', new THREE.BufferAttribute(this.eyeParticleSizes, 1));
+    this.eyeParticleGeometry.setAttribute('aAlpha', new THREE.BufferAttribute(this.eyeParticleAlphas, 1));
+    this.eyeParticleGeometry.setAttribute('aColor', new THREE.BufferAttribute(this.eyeParticleColors, 3));
+    const eyeParticleMaterial = new THREE.ShaderMaterial({
+      vertexShader: SPARK_VERT,
+      fragmentShader: SPARK_FRAG,
+      transparent: true,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      depthTest: false,
+    });
+    this.eyeParticlePoints = new THREE.Points(this.eyeParticleGeometry, eyeParticleMaterial);
+    this.eyeParticlePoints.frustumCulled = false;
+    this.eyeParticlePoints.renderOrder = 9;
+    this.eyeParticlePoints.visible = false;
+
     for (const obj of [
       this.orbRed, this.orbBlue, this.fingerRed, this.fingerBlue,
       this.flash, this.vortex, this.sphereCore, this.disc, this.burst,
       this.sparkPoints, this.debrisMesh,
+      ...this.eyeMeshes, this.faceAura, this.eyeParticlePoints,
       this.orbitTrailRed.mesh, this.orbitTrailBlue.mesh,
       this.lightningGlow.mesh, this.lightningCore.mesh,
       this.launchTrail.mesh, this.impactLightning.mesh,
@@ -320,18 +387,28 @@ export class EffectEngine {
       this.fxGroup.add(obj);
     }
 
-    // Post-processing: HDR bloom -> grain/chroma/vignette -> tone mapping + sRGB
-    const renderTarget = new THREE.WebGLRenderTarget(1, 1, {
+    // Selective bloom: only FX (red / blue / purple) are rendered into this
+    // composer, so the camera background never receives shine or glow.
+    const hdrTarget = () => new THREE.WebGLRenderTarget(1, 1, {
       type: THREE.HalfFloatType,
       samples: 0,
     });
-    this.composer = new EffectComposer(this.renderer, renderTarget);
-    this.composer.addPass(new RenderPass(this.scene, this.camera));
-    this.bloom = new UnrealBloomPass(new THREE.Vector2(1, 1), 0.85, 0.55, 0.92);
-    this.composer.addPass(this.bloom);
-    this.finalPass = new ShaderPass(FINAL_PASS_SHADER);
-    this.composer.addPass(this.finalPass);
-    this.composer.addPass(new OutputPass());
+    this.fxComposer = new EffectComposer(this.renderer, hdrTarget());
+    this.fxComposer.renderToScreen = false;
+    const fxPass = new RenderPass(this.fxScene, this.camera);
+    fxPass.clearColor = new THREE.Color(0x000000);
+    fxPass.clearAlpha = 1;
+    this.fxComposer.addPass(fxPass);
+    // Tight, local bloom on the FX layer only — never a full-frame shine.
+    this.bloom = new UnrealBloomPass(new THREE.Vector2(1, 1), 0.25, 0.05, 1.0);
+    this.bloom.compositeMaterial.uniforms.bloomFactors.value = [1.0, 0.35, 0.0, 0.0, 0.0];
+    this.fxComposer.addPass(this.bloom);
+
+    // Normal camera + highlighted FX layer, written directly to screen.
+    this.mainComposer = new EffectComposer(this.renderer, hdrTarget());
+    this.mainComposer.addPass(new RenderPass(this.bgScene, this.camera));
+    this.compositePass = new ShaderPass(COMPOSITE_SHADER);
+    this.mainComposer.addPass(this.compositePass);
   }
 
   private uniforms(mesh: THREE.Mesh): Record<string, THREE.IUniform> {
@@ -350,40 +427,35 @@ export class EffectEngine {
 
     this.renderer.setPixelRatio(dpr);
     this.renderer.setSize(this.width, this.height, false);
-    this.composer.setPixelRatio(dpr);
-    this.composer.setSize(this.width, this.height);
+    this.fxComposer.setPixelRatio(dpr);
+    this.fxComposer.setSize(this.width, this.height);
+    this.mainComposer.setPixelRatio(dpr);
+    this.mainComposer.setSize(this.width, this.height);
     this.bloom.setSize(this.width * dpr, this.height * dpr);
-    this.finalPass.uniforms.uResolution.value.set(this.width * dpr, this.height * dpr);
   }
 
-  render(dt: number, seq: SequenceSnapshot, hand: HandState, mapping: FrameMapping): void {
+  render(
+    dt: number,
+    seq: SequenceSnapshot,
+    hand: HandState,
+    eyes: EyeState,
+    mapping: FrameMapping,
+  ): void {
     this.time += dt;
     const t = this.time;
     const bg = this.bgMaterial.uniforms;
 
-    bg.uTime.value = t;
     bg.uVideoAspect.value = mapping.videoAspect;
     bg.uScreenAspect.value = mapping.screenAspect;
     bg.uMirror.value = mapping.mirror ? 1 : 0;
-    bg.uResolution.value.set(this.width * this.renderer.getPixelRatio(), this.height * this.renderer.getPixelRatio());
-    this.finalPass.uniforms.uTime.value = t;
-    this.finalPass.uniforms.uGrain.value = 0.042;
+    bg.uResolution.value.set(
+      this.width * this.renderer.getPixelRatio(),
+      this.height * this.renderer.getPixelRatio(),
+    );
 
-    // Reset per-frame uniforms; the active phase sets them below.
-    bg.uPurpleTint.value = 0;
-    bg.uPurpleSpill.value = 0;
-    bg.uPurpleCenter.value.set(seq.anchor.x, seq.anchor.y);
-    bg.uPurpleRadius.value = 0.38;
-    bg.uDesaturate.value = 0;
-    bg.uMotionBlur.value = 0;
-    bg.uHeatStrength.value = 0;
-    bg.uHeatCenter.value.set(seq.anchor.x, seq.anchor.y);
-    bg.uExposure.value = 1;
     const shake = new THREE.Vector2();
-
     this.hideAllTransient();
 
-    // Phase entry hooks (regenerate procedural bursts so nothing loops).
     if (seq.phase !== this.lastPhase) {
       this.onPhaseEnter(seq);
       this.lastPhase = seq.phase;
@@ -392,34 +464,34 @@ export class EffectEngine {
 
     switch (seq.phase) {
       case 'charge':
-        this.updateCharge(seq, hand, t);
+        this.updateCharge(hand, t);
         break;
-      case 'orbit':
-        this.updateOrbit(seq, t);
+      case 'form':
+        this.updateForm(seq, t);
         break;
-      case 'fusion':
-        this.updateFusion(seq, t, bg);
-        break;
-      case 'sphere':
-        this.updateSphere(seq, t, bg);
+      case 'hold':
+        this.updateHold(seq, t);
         break;
       case 'launch':
-        this.updateLaunch(seq, t, bg);
+        this.updateLaunch(seq, t);
         break;
-      case 'impact':
-        this.updateImpact(seq, t, bg, shake);
+      case 'blast':
+        this.updateBlast(seq, t, shake);
         break;
       case 'fade':
-        this.updateFade(seq, bg, shake);
+        this.updateFade(seq);
         break;
     }
 
     this.updateSparks(dt);
     this.updateDebris(dt);
+    this.updateSixEyes(dt, eyes);
     bg.uShake.value.copy(shake);
     this.fxGroup.position.set(shake.x, shake.y, 0);
 
-    this.composer.render(dt);
+    this.fxComposer.render(dt);
+    this.compositePass.uniforms.tFx.value = this.fxComposer.readBuffer.texture;
+    this.mainComposer.render(dt);
   }
 
   private hideAllTransient(): void {
@@ -436,18 +508,19 @@ export class EffectEngine {
   }
 
   private onPhaseEnter(seq: SequenceSnapshot): void {
-    if (seq.phase === 'fusion') {
-      this.emitSparks(seq.anchor, 90, 0.42, VIOLET, 0.9);
-      this.emitSparks(seq.anchor, 30, 0.55, WHITE_VIOLET, 1.1);
-    } else if (seq.phase === 'sphere') {
-      this.emitSparks(seq.anchor, 40, 0.28, WHITE_VIOLET, 0.7);
-    } else if (seq.phase === 'impact') {
-      this.spawnDebris(seq.anchor);
+    if (seq.phase === 'hold') {
+      this.emitSparks(seq.anchor, 26, 0.22, VIOLET, 0.7);
+    } else if (seq.phase === 'launch') {
+      this.emitSparks(seq.launchPoint, 28, 0.26, VIOLET, 0.45);
+    } else if (seq.phase === 'blast') {
+      this.spawnDebris(seq.impactPoint);
+      this.emitSparks(seq.impactPoint, 95, 0.55, VIOLET, 0.95);
+      this.emitSparks(seq.impactPoint, 32, 0.62, WHITE_VIOLET, 0.85);
     }
   }
 
-  // ---------- 1. Charge ----------
-  private updateCharge(seq: SequenceSnapshot, hand: HandState, t: number): void {
+  // ---------- 1. Charge: Reversal Red + Lapse Blue on the two fingers ----------
+  private updateCharge(hand: HandState, t: number): void {
     if (!hand.present) return;
     const pulse = 0.9 + 0.1 * Math.sin(t * 11.0);
     const fingerLift = 0.042 + Math.sin(t * 3.2) * 0.003;
@@ -463,19 +536,14 @@ export class EffectEngine {
       this.uniforms(mesh).uTime.value = t;
       this.uniforms(mesh).uIntensity.value = intensity;
     };
-    setFinger(this.fingerRed, hand.indexBase, hand.indexTip, 0.65 * pulse);
-    setFinger(this.fingerBlue, hand.middleBase, hand.middleTip, 0.65 * pulse);
+    setFinger(this.fingerRed, hand.indexBase, hand.indexTip, 0.48 * pulse);
+    setFinger(this.fingerBlue, hand.middleBase, hand.middleTip, 0.48 * pulse);
 
     const redTip = this.aboveTip(hand.indexBase, hand.indexTip, fingerLift, t, 0.0);
     const blueTip = this.aboveTip(hand.middleBase, hand.middleTip, fingerLift, t, 1.7);
-    this.placeOrb(this.orbRed, redTip, 0.135, pulse, t);
-    this.placeOrb(this.orbBlue, blueTip, 0.135, pulse, t);
-
-    // Small room tint under the orbs.
-    const bg = this.bgMaterial.uniforms;
-    bg.uPurpleCenter.value.set(seq.anchor.x, seq.anchor.y);
-    bg.uPurpleSpill.value = 0.10;
-    bg.uPurpleRadius.value = 0.28;
+    // Slightly bigger, bright-shining red and blue orbs; everything else stays as-is.
+    this.placeOrb(this.orbRed, redTip, 0.14, 1.45 * pulse, t);
+    this.placeOrb(this.orbBlue, blueTip, 0.14, 1.45 * pulse, t);
   }
 
   private aboveTip(base: Vec2, tip: Vec2, lift: number, t: number, phase: number): Vec2 {
@@ -498,148 +566,120 @@ export class EffectEngine {
     u.uIntensity.value = intensity;
   }
 
-  // ---------- 2. Orbit (0.65 s) ----------
-  private orbitPos(localT: number, startSep: number, anchor: Vec2, indexSide: boolean): Vec2 {
-    const e = smoothstep(0, 1, localT);
-    const radius = startSep * (1 + 0.28 * Math.sin(Math.PI * e)) * (1 - e) + 0.002;
-    const angle = localT * TAU * 1.85 + (indexSide ? 0 : Math.PI);
+  // ---------- 2. Form: two colours fuse into purple AT the fingers ----------
+  private formPos(p: number, anchor: Vec2, indexSide: boolean): Vec2 {
+    const radius = 0.052 * (1 - smoothstep(0, 1, p)) + 0.002;
+    const angle = p * TAU * 1.2 + (indexSide ? 0 : Math.PI);
     return {
       x: anchor.x + Math.cos(angle) * radius,
       y: anchor.y + Math.sin(angle) * radius * 0.82,
     };
   }
 
-  private updateOrbit(seq: SequenceSnapshot, t: number): void {
-    const p = seq.phaseT;
-    const startSep = Math.max(0.028, Math.min(0.12,
-      Math.hypot(seq.startIndex.x - seq.startMiddle.x, seq.startIndex.y - seq.startMiddle.y) * 0.5));
+  private updateForm(seq: SequenceSnapshot, t: number): void {
+    const p = seq.formT;
+    const anchor = seq.anchor;
 
-    this.drawOrbitTrail(this.orbitTrailRed, p, startSep, seq.anchor, true, RED, t);
-    this.drawOrbitTrail(this.orbitTrailBlue, p, startSep, seq.anchor, false, BLUE, t);
+    this.drawFormTrail(this.orbitTrailRed, p, anchor, true, RED, t);
+    this.drawFormTrail(this.orbitTrailBlue, p, anchor, false, BLUE, t);
 
-    const redPos = this.orbitPos(p, startSep, seq.anchor, true);
-    const bluePos = this.orbitPos(p, startSep, seq.anchor, false);
-    const orbSize = lerp(0.13, 0.085, p);
-    this.placeOrb(this.orbRed, redPos, orbSize, 1.2 + 0.5 * p, t);
-    this.placeOrb(this.orbBlue, bluePos, orbSize, 1.2 + 0.5 * p, t);
-
-    if (Math.random() < 0.9) {
-      this.emitSparks(redPos, 1, 0.11, RED, 0.5);
-      this.emitSparks(bluePos, 1, 0.11, BLUE, 0.5);
+    const redPos = this.formPos(p, anchor, true);
+    const bluePos = this.formPos(p, anchor, false);
+    const orbSize = lerp(0.125, 0.045, p);
+    const orbFade = 1 - smoothstep(0.65, 1.0, p);
+    if (orbFade > 0.01) {
+      this.placeOrb(this.orbRed, redPos, orbSize, (1.3 + 0.25 * p) * orbFade, t);
+      this.placeOrb(this.orbBlue, bluePos, orbSize, (1.3 + 0.25 * p) * orbFade, t);
     }
 
-    const bg = this.bgMaterial.uniforms;
-    bg.uPurpleTint.value = 0.12 * p * p;
-    bg.uPurpleSpill.value = 0.14 * p;
-    bg.uPurpleCenter.value.set(seq.anchor.x, seq.anchor.y);
+    // The two colours condense into purple at the fingertip midpoint.
+    const purpleEnv = smoothstep(0.5, 1.0, p);
+    if (purpleEnv > 0.01) {
+      const vortexEnv = purpleEnv * (1 - 0.25 * smoothstep(0.85, 1.0, p));
+      this.vortex.visible = true;
+      this.vortex.position.set(anchor.x, anchor.y, 0);
+      this.vortex.scale.set(lerp(0.13, 0.3, purpleEnv), lerp(0.13, 0.3, purpleEnv), 1);
+      this.uniforms(this.vortex).uTime.value = t;
+      this.uniforms(this.vortex).uProgress.value = p;
+      this.uniforms(this.vortex).uIntensity.value = vortexEnv * 0.85;
+
+      this.placeOrb(this.sphereCore, anchor, lerp(0.055, 0.115, purpleEnv),
+        purpleEnv * 1.0, t);
+
+      const flashEnv = Math.exp(-Math.pow((p - 0.92) / 0.09, 2));
+      if (flashEnv > 0.01) {
+        this.flash.visible = true;
+        this.flash.position.set(anchor.x, anchor.y, 0);
+        this.flash.scale.set(0.6, 0.6, 1);
+        this.uniforms(this.flash).uIntensity.value = flashEnv * 1.0;
+        this.uniforms(this.flash).uRadius.value = 0.85;
+      }
+    }
+
+    if (p > 0.72 && Math.random() < 0.65) {
+      this.emitSparks(anchor, 2, 0.15, VIOLET, 0.45);
+    }
   }
 
-  private drawOrbitTrail(
+  private drawFormTrail(
     ribbon: Ribbon,
     p: number,
-    startSep: number,
     anchor: Vec2,
     indexSide: boolean,
     color: THREE.Color,
     t: number,
   ): void {
-    const samples = 64;
-    const trailSpan = 0.48;
+    const samples = 48;
+    const span = 0.55;
     const points: Vec2[] = [];
     const widths: number[] = [];
     const colors: THREE.Color[] = [];
     const alphas: number[] = [];
     for (let i = 0; i < samples; i++) {
       const f = i / (samples - 1);
-      const local = Math.max(0, p - trailSpan * (1 - f));
-      points.push(this.orbitPos(local, startSep, anchor, indexSide));
-      widths.push(lerp(0.002, 0.024, Math.pow(f, 1.6)));
-      colors.push(f > 0.85 ? WHITE_VIOLET : color);
-      alphas.push(Math.pow(f, 1.4) * (0.65 + 0.35 * Math.sin(t * 20 + f * 6)));
+      const local = Math.max(0, p - span * (1 - f));
+      points.push(this.formPos(local, anchor, indexSide));
+      widths.push(lerp(0.002, 0.019, Math.pow(f, 1.5)));
+      colors.push(f > 0.86 ? WHITE_VIOLET : color);
+      alphas.push(Math.pow(f, 1.4) * (0.7 + 0.3 * Math.sin(t * 20 + f * 6)));
     }
     ribbon.update(points, widths, colors, alphas);
   }
 
-  // ---------- 3. Fusion (0.65 s) ----------
-  private updateFusion(seq: SequenceSnapshot, t: number, bg: Record<string, THREE.IUniform>): void {
-    const p = seq.phaseT;
-    const flashEnv = Math.exp(-Math.pow((p - 0.09) / 0.11, 2));
-    if (flashEnv > 0.01) {
-      this.flash.visible = true;
-      this.flash.position.set(seq.anchor.x, seq.anchor.y, 0);
-      this.flash.scale.set(1.4, 1.4, 1);
-      this.uniforms(this.flash).uIntensity.value = flashEnv * 3.6;
-      this.uniforms(this.flash).uRadius.value = lerp(0.7, 1.7, p);
-    }
-
-    const vortexEnv = smoothstep(0.05, 0.28, p) * (1 - smoothstep(0.68, 1.0, p));
-    if (vortexEnv > 0.01) {
-      const size = lerp(0.22, 0.62, smoothstep(0.05, 0.75, p));
-      this.vortex.visible = true;
-      this.vortex.position.set(seq.anchor.x, seq.anchor.y, 0);
-      this.vortex.scale.set(size, size, 1);
-      this.uniforms(this.vortex).uTime.value = t;
-      this.uniforms(this.vortex).uProgress.value = p;
-      this.uniforms(this.vortex).uIntensity.value = vortexEnv * 1.75;
-    }
-
-    this.setShockwave(0, seq.anchor, lerp(0.08, 0.75, clamp((p - 0.18) / 0.82, 0, 1)),
-      0.02, (1 - p) * 0.55 * smoothstep(0.18, 0.3, p), t);
-
-    bg.uPurpleTint.value = lerp(0.15, 0.62, smoothstep(0.05, 0.95, p));
-    bg.uPurpleSpill.value = 0.42 * p;
-    bg.uPurpleCenter.value.set(seq.anchor.x, seq.anchor.y);
-    bg.uPurpleRadius.value = lerp(0.3, 0.7, p);
-    bg.uHeatCenter.value.set(seq.anchor.x, seq.anchor.y);
-    bg.uHeatRadius.value = 0.18;
-    bg.uHeatStrength.value = 0.5 * smoothstep(0.4, 1.0, p);
-  }
-
-  // ---------- 4. Sphere (1.0 s) ----------
-  private updateSphere(seq: SequenceSnapshot, t: number, bg: Record<string, THREE.IUniform>): void {
-    const p = seq.phaseT;
+  // ---------- 3. Hold: purple stays at the finger position until thrown ----------
+  private updateHold(seq: SequenceSnapshot, t: number): void {
     const center = seq.anchor;
-    const grow = smoothstep(0, 0.28, p);
-    const coreSize = lerp(0.09, 0.195, grow) * (1 + 0.03 * Math.sin(t * 24));
+    const power = 0.95 + 0.28 * smoothstep(0, 1.2, seq.holdTime);
+    const pulse = 1 + 0.035 * Math.sin(t * 19);
 
-    this.placeOrb(this.sphereCore, center, coreSize, 1.45 + 0.25 * Math.sin(t * 17), t);
+    this.placeOrb(this.sphereCore, center, 0.12 * pulse, 1.05 * power, t);
+
+    this.vortex.visible = true;
+    this.vortex.position.set(center.x, center.y, 0);
+    this.vortex.scale.set(0.28, 0.28, 1);
+    this.uniforms(this.vortex).uTime.value = t;
+    this.uniforms(this.vortex).uProgress.value = 1;
+    this.uniforms(this.vortex).uIntensity.value = 0.45 * power;
 
     this.disc.visible = true;
     this.disc.position.set(center.x, center.y, 0);
     this.disc.rotation.set(1.02 + Math.sin(t * 1.7) * 0.28, 0, t * 0.55);
-    const discSize = lerp(0.12, 0.44, grow);
-    this.disc.scale.set(discSize, discSize, 1);
+    this.disc.scale.set(0.3, 0.3, 1);
     this.uniforms(this.disc).uTime.value = t;
-    this.uniforms(this.disc).uIntensity.value = 1.15 * grow;
+    this.uniforms(this.disc).uIntensity.value = 0.6 * power;
 
-    // Crackling lightning ring, regenerated every ~45 ms.
-    const ringRadius = lerp(0.07, 0.135, grow) * (1 + 0.04 * Math.sin(t * 21));
-    this.drawLightningRing(center, ringRadius, t, 0.03, this.lightningGlow, VIOLET, 0.055, 1.4);
-    this.drawLightningRing(center, ringRadius, t, 0.009, this.lightningCore, WHITE_VIOLET, 0.011, 2.1);
+    const ringRadius = 0.095 * (1 + 0.04 * Math.sin(t * 21));
+    this.drawLightningRing(center, ringRadius, t, 0.02, this.lightningGlow, VIOLET, 0.05, 0.75);
+    this.drawLightningRing(center, ringRadius, t, 0.008, this.lightningCore, WHITE_VIOLET, 0.011, 1.1);
 
-    // Expanding faint shockwave rings (staggered).
-    for (let i = 0; i < 3; i++) {
-      const local = (p * 1.4 - i * 0.28);
-      if (local > 0 && local < 1) {
-        this.setShockwave(i, center, lerp(0.12, 0.62, local), 0.016,
-          (1 - local) * 0.42, t);
-      }
-    }
+    this.setShockwave(0, center, 0.13 + 0.022 * Math.sin(t * 4.2), 0.012, 0.18 * power, t);
 
-    if (Math.random() < 0.85) {
+    if (Math.random() < 0.55) {
       const a = Math.random() * TAU;
-      const r = ringRadius * (0.8 + Math.random() * 0.5);
+      const r = ringRadius * (0.85 + Math.random() * 0.45);
       this.emitSparks({ x: center.x + Math.cos(a) * r, y: center.y + Math.sin(a) * r },
-        2, 0.16, Math.random() < 0.4 ? WHITE_VIOLET : VIOLET, 0.65);
+        1, 0.13, Math.random() < 0.4 ? WHITE_VIOLET : VIOLET, 0.5);
     }
-
-    bg.uPurpleTint.value = 0.52;
-    bg.uPurpleSpill.value = 0.55;
-    bg.uPurpleCenter.value.set(center.x, center.y);
-    bg.uPurpleRadius.value = 0.48;
-    bg.uHeatCenter.value.set(center.x, center.y);
-    bg.uHeatRadius.value = 0.22;
-    bg.uHeatStrength.value = grow;
   }
 
   private drawLightningRing(
@@ -691,108 +731,111 @@ export class EffectEngine {
     u.uTime.value = t;
   }
 
-  // ---------- 5. Launch (0.55 s) ----------
-  private updateLaunch(seq: SequenceSnapshot, t: number, bg: Record<string, THREE.IUniform>): void {
+  // ---------- 4. Launch: only purple streaks along the detected throw ----------
+  private updateLaunch(seq: SequenceSnapshot, t: number): void {
     const p = seq.phaseT;
-    const dir: Vec2 = { x: -0.62, y: 0.78 };
-    const travel = Math.pow(p, 2.1) * 0.82;
-    const pos: Vec2 = { x: seq.anchor.x + dir.x * travel, y: seq.anchor.y + dir.y * travel };
-    const shrink = 1 - smoothstep(0.05, 1.0, p) * 0.9;
+    const ease = Math.pow(p, 1.35);
+    const pos = lerpVec(seq.launchPoint, seq.impactPoint, ease);
+    const shrink = 1 - smoothstep(0.1, 1.0, p) * 0.4;
 
-    this.placeOrb(this.sphereCore, pos, 0.19 * shrink, 1.7 * (1 - p * 0.5), t);
+    this.placeOrb(this.sphereCore, pos, 0.125 * shrink, 1.2, t);
     this.disc.visible = true;
     this.disc.position.set(pos.x, pos.y, 0);
     this.disc.rotation.set(1.02, 0, t * 1.2);
-    this.disc.scale.set(0.44 * shrink, 0.44 * shrink, 1);
+    this.disc.scale.set(0.26 * shrink, 0.26 * shrink, 1);
     this.uniforms(this.disc).uTime.value = t;
-    this.uniforms(this.disc).uIntensity.value = 1.0 * (1 - p);
+    this.uniforms(this.disc).uIntensity.value = 0.65 * (1 - p * 0.35);
 
-    const ringRadius = 0.13 * shrink;
-    this.drawLightningRing(pos, ringRadius, t, 0.009 * shrink, this.lightningCore,
-      WHITE_VIOLET, 0.011 * shrink, 1.6 * (1 - p));
+    this.drawLightningRing(pos, 0.075 * shrink, t, 0.008 * shrink, this.lightningCore,
+      WHITE_VIOLET, 0.011 * shrink, 0.9 * (1 - p * 0.3));
 
-    // Thin tapering streak back toward the launch point.
+    // Purple trail tracing the exact detected throw path.
     const points: Vec2[] = [];
     const widths: number[] = [];
     const colors: THREE.Color[] = [];
     const alphas: number[] = [];
-    const tailT = Math.max(0, p - 0.42);
+    const tailT = Math.max(0, p - 0.55);
     for (let i = 0; i < 28; i++) {
       const f = i / 27;
       const lp = lerp(tailT, p, f);
-      const d = Math.pow(lp, 2.1) * 0.82;
-      points.push({ x: seq.anchor.x + dir.x * d, y: seq.anchor.y + dir.y * d });
-      widths.push(lerp(0.001, 0.016 * shrink, Math.pow(f, 1.7)));
-      colors.push(f > 0.8 ? WHITE_VIOLET : VIOLET);
-      alphas.push(Math.pow(f, 1.3) * (1 - p * 0.45));
+      points.push(lerpVec(seq.launchPoint, seq.impactPoint, Math.pow(lp, 1.35)));
+      widths.push(lerp(0.001, 0.016 * shrink, Math.pow(f, 1.5)));
+      colors.push(f > 0.82 ? WHITE_VIOLET : VIOLET);
+      alphas.push(Math.pow(f, 1.3) * 0.8 * (1 - p * 0.25));
     }
     this.launchTrail.update(points, widths, colors, alphas);
 
     if (Math.random() < 0.8) {
-      this.emitSparks(pos, 2, 0.12, WHITE_VIOLET, 0.4);
+      this.emitSparks(pos, 2, 0.12, VIOLET, 0.4);
     }
-
-    bg.uPurpleTint.value = 0.52 * (1 - smoothstep(0.0, 0.85, p));
-    bg.uPurpleSpill.value = 0.45 * (1 - p);
-    bg.uPurpleCenter.value.set(pos.x, pos.y);
-    bg.uHeatCenter.value.set(pos.x, pos.y);
-    bg.uHeatStrength.value = 0.8 * (1 - p);
   }
 
-  // ---------- 6. Impact (1.05 s) ----------
-  private updateImpact(
+  // ---------- 5. Blast: purple detonates and stays at the detected place ----------
+  private updateBlast(
     seq: SequenceSnapshot,
     t: number,
-    bg: Record<string, THREE.IUniform>,
     shake: THREE.Vector2,
   ): void {
     const p = seq.phaseT;
-    const impact: Vec2 = {
-      x: clamp(seq.anchor.x - 0.42, -0.18, 0.18),
-      y: clamp(seq.anchor.y + 0.46, -0.05, 0.34),
-    };
+    const impact = seq.impactPoint;
+    const power = 0.85 + 0.45 * seq.throwPower;
+    const tail = smoothstep(0.72, 1.0, p);
 
-    // Brief desaturation + directional motion blur, then the burst.
-    const pre = 1 - smoothstep(0.12, 0.30, p);
-    bg.uDesaturate.value = pre * 0.82;
-    bg.uMotionBlur.value = pre * 0.055;
-    bg.uBlurDir.value.set(-0.62, 0.78);
-    bg.uExposure.value = 1 - pre * 0.16;
+    // Brief white-violet detonation flash at the detected place.
+    const flashEnv = 1 - smoothstep(0.0, 0.16, p);
+    if (flashEnv > 0.01) {
+      this.flash.visible = true;
+      this.flash.position.set(impact.x, impact.y, 0);
+      this.flash.scale.set(0.75 * power, 0.75 * power, 1);
+      this.uniforms(this.flash).uIntensity.value = flashEnv * 1.1;
+      this.uniforms(this.flash).uRadius.value = lerp(0.55, 0.9, p);
+    }
 
-    const burstEnv = smoothstep(0.12, 0.24, p) * (1 - smoothstep(0.45, 1.0, p));
+    // Purple blast rays and cloud, lingering at the impact point.
+    const burstEnv = smoothstep(0.04, 0.16, p) * (1 - smoothstep(0.58, 1.0, p));
     if (burstEnv > 0.01) {
       this.burst.visible = true;
       this.burst.position.set(impact.x, impact.y, 0);
-      const size = lerp(0.6, 2.3, smoothstep(0.12, 0.6, p));
+      const size = lerp(0.42, 1.05, smoothstep(0.04, 0.5, p)) * power;
       this.burst.scale.set(size, size, 1);
       this.uniforms(this.burst).uTime.value = t;
-      this.uniforms(this.burst).uProgress.value = clamp((p - 0.12) / 0.88, 0, 1);
-      this.uniforms(this.burst).uIntensity.value = burstEnv * 2.1;
+      this.uniforms(this.burst).uProgress.value = clamp((p - 0.04) / 0.96, 0, 1);
+      this.uniforms(this.burst).uIntensity.value = burstEnv * 0.85;
     }
 
-    // Jagged lightning ring at the impact point.
-    if (p > 0.14 && p < 0.85) {
-      const env = smoothstep(0.14, 0.22, p) * (1 - smoothstep(0.55, 0.85, p));
-      const r = lerp(0.06, 0.42, clamp((p - 0.14) / 0.71, 0, 1));
-      this.drawImpactLightning(impact, r, t, 0.028, VIOLET, 1.6 * env);
-      this.drawImpactLightning(impact, r, t, 0.008, WHITE_VIOLET, 2.2 * env);
-      this.setShockwave(0, impact, r * 1.5, 0.02, env * 0.9, t);
-      this.setShockwave(1, impact, r * 2.0, 0.012, env * 0.55, t);
+    // Purple core stays anchored at the detected throw place until fade.
+    this.placeOrb(this.sphereCore, impact,
+      lerp(0.12, 0.18, smoothstep(0, 0.2, p)) * (1 - 0.5 * tail) * power,
+      1.15 * (1 - 0.65 * tail), t);
+
+    const swirlEnv = smoothstep(0.05, 0.2, p) * (1 - smoothstep(0.35, 0.75, p));
+    if (swirlEnv > 0.01) {
+      this.vortex.visible = true;
+      this.vortex.position.set(impact.x, impact.y, 0);
+      this.vortex.scale.set(0.5 * power, 0.5 * power, 1);
+      this.uniforms(this.vortex).uTime.value = t;
+      this.uniforms(this.vortex).uProgress.value = p;
+      this.uniforms(this.vortex).uIntensity.value = swirlEnv * 0.65;
     }
 
-    if (p > 0.16 && p < 0.5 && Math.random() < 0.85) {
-      this.emitSparks(impact, 6, 0.55, Math.random() < 0.35 ? WHITE_VIOLET : VIOLET, 0.85);
+    // Jagged purple lightning ring and expanding shockwaves at the impact.
+    if (p > 0.05 && p < 0.88) {
+      const env = smoothstep(0.05, 0.14, p) * (1 - smoothstep(0.55, 0.88, p));
+      const r = lerp(0.07, 0.36, clamp((p - 0.05) / 0.75, 0, 1)) * power;
+      this.drawImpactLightning(impact, r, t, 0.024, VIOLET, 0.95 * env);
+      this.drawImpactLightning(impact, r, t, 0.008, WHITE_VIOLET, 1.3 * env);
+      this.setShockwave(0, impact, r * 1.45, 0.02, env * 0.55, t);
+      this.setShockwave(1, impact, r * 1.9, 0.012, env * 0.35, t);
     }
 
-    // Camera shake decaying from the blast.
-    const shakeEnv = smoothstep(0.1, 0.2, p) * (1 - smoothstep(0.25, 0.95, p));
-    const amp = 0.032 * shakeEnv;
+    if (p > 0.08 && p < 0.55 && Math.random() < 0.85) {
+      this.emitSparks(impact, 6, 0.52, Math.random() < 0.35 ? WHITE_VIOLET : VIOLET, 0.85);
+    }
+
+    // Small physical camera shake (no colour change to the camera feed).
+    const shakeEnv = smoothstep(0.04, 0.14, p) * (1 - smoothstep(0.22, 0.75, p));
+    const amp = 0.02 * shakeEnv * power;
     shake.set((Math.random() * 2 - 1) * amp, (Math.random() * 2 - 1) * amp);
-
-    bg.uPurpleTint.value = burstEnv * 0.45;
-    bg.uPurpleSpill.value = burstEnv * 0.4;
-    bg.uPurpleCenter.value.set(impact.x, impact.y);
-    bg.uPurpleRadius.value = 0.65;
   }
 
   private drawImpactLightning(
@@ -821,19 +864,17 @@ export class EffectEngine {
     this.impactLightning.update(points, widths, colors, alphas);
   }
 
-  // ---------- 7. Fade back to clean camera ----------
-  private updateFade(
-    seq: SequenceSnapshot,
-    bg: Record<string, THREE.IUniform>,
-    shake: THREE.Vector2,
-  ): void {
+  // ---------- 6. Fade: afterglow settles at the throw place, clean camera returns ----------
+  private updateFade(seq: SequenceSnapshot): void {
     const fade = 1 - smoothstep(0, 1, seq.phaseT);
-    bg.uPurpleTint.value = 0.12 * fade;
-    bg.uPurpleSpill.value = 0.1 * fade;
-    bg.uPurpleCenter.value.set(seq.anchor.x, seq.anchor.y);
-    bg.uDesaturate.value = 0.12 * fade;
-    const amp = 0.006 * fade;
-    shake.set((Math.random() * 2 - 1) * amp, (Math.random() * 2 - 1) * amp);
+    if (fade <= 0.01) return;
+    this.placeOrb(this.sphereCore, seq.impactPoint, 0.09 * fade, 0.6 * fade, this.time);
+    this.burst.visible = true;
+    this.burst.position.set(seq.impactPoint.x, seq.impactPoint.y, 0);
+    this.burst.scale.set(0.5 * fade, 0.5 * fade, 1);
+    this.uniforms(this.burst).uTime.value = this.time;
+    this.uniforms(this.burst).uProgress.value = 1 - fade;
+    this.uniforms(this.burst).uIntensity.value = 0.25 * fade;
   }
 
   // ---------- Procedural particles & debris ----------
@@ -872,7 +913,7 @@ export class EffectEngine {
         this.sparkPositions[i * 3 + 1] = s.y;
         this.sparkPositions[i * 3 + 2] = 0;
         this.sparkSizes[i] = s.size * (0.35 + 0.65 * f);
-        this.sparkAlphas[i] = Math.pow(f, 0.8) * 1.4;
+        this.sparkAlphas[i] = Math.pow(f, 0.8) * 1.0;
         this.sparkColors[i * 3] = s.color.r;
         this.sparkColors[i * 3 + 1] = s.color.g;
         this.sparkColors[i * 3 + 2] = s.color.b;
@@ -951,6 +992,107 @@ export class EffectEngine {
     }
   }
 
+  // ---------- Six Eyes: ice-blue crystalline irises, aura & floating particles ----------
+  private updateSixEyes(dt: number, eyes: EyeState): void {
+    const conf = eyes.confidence;
+    for (let i = 0; i < 2; i++) {
+      const mesh = this.eyeMeshes[i];
+      const e = eyes.eyes[i];
+      const blink = smoothstep(0.06, 0.24, e.openness);
+      mesh.visible = conf > 0.01 && blink > 0.01;
+      if (!mesh.visible) continue;
+      mesh.position.set(e.center.x, e.center.y, 0);
+      mesh.rotation.z = e.angle;
+      mesh.scale.set(e.width * 1.65, e.height * 2.6, 1);
+      const u = this.uniforms(mesh);
+      u.uTime.value = this.time;
+      u.uIntensity.value = 1.55 * conf;
+      u.uOpenness.value = e.openness;
+      u.uEyeWidth.value = e.width;
+      u.uEyeHeight.value = e.height;
+      // Transform the world-space iris offset into the eye quad's local space.
+      const dx = e.irisCenter.x - e.center.x;
+      const dy = e.irisCenter.y - e.center.y;
+      const c = Math.cos(-e.angle);
+      const s = Math.sin(-e.angle);
+      (u.uIrisOffset.value as THREE.Vector2).set(dx * c - dy * s, dx * s + dy * c);
+      u.uIrisRadius.value = e.irisRadius;
+    }
+
+    this.faceAura.visible = conf > 0.01;
+    if (this.faceAura.visible) {
+      const size = eyes.faceRadius * 3.4;
+      this.faceAura.position.set(eyes.faceCenter.x, eyes.faceCenter.y, 0);
+      this.faceAura.scale.set(size, size, 1);
+      this.uniforms(this.faceAura).uTime.value = this.time;
+      this.uniforms(this.faceAura).uIntensity.value = 0.55 * conf;
+    }
+
+    if (conf > 0.1) {
+      this.eyeEmitTimer += dt;
+      while (this.eyeEmitTimer >= 0.045) {
+        this.eyeEmitTimer -= 0.045;
+        this.emitEyeParticle(eyes);
+      }
+    }
+    this.updateEyeParticles(dt);
+  }
+
+  private emitEyeParticle(eyes: EyeState): void {
+    const i = this.eyeEmitCursor++ % MAX_EYE_PARTICLES;
+    const p = this.eyeParticles[i];
+    const a = Math.random() * TAU;
+    const r = eyes.faceRadius * (0.45 + Math.random() * 0.85);
+    p.x = eyes.faceCenter.x + Math.cos(a) * r;
+    p.y = eyes.faceCenter.y + Math.sin(a) * r * 1.15;
+    p.vx = (Math.random() - 0.5) * 0.022;
+    p.vy = 0.012 + Math.random() * 0.032;
+    p.size = 2.0 + Math.random() * 4.0;
+    p.maxLife = 0.9 + Math.random() * 1.2;
+    p.life = p.maxLife;
+    const col = ICE_BLUE.clone().lerp(WHITE_BLUE, Math.random() * 0.6);
+    this.eyeParticleColors[i * 3] = col.r;
+    this.eyeParticleColors[i * 3 + 1] = col.g;
+    this.eyeParticleColors[i * 3 + 2] = col.b;
+  }
+
+  private updateEyeParticles(dt: number): void {
+    let alive = 0;
+    for (let i = 0; i < MAX_EYE_PARTICLES; i++) {
+      const p = this.eyeParticles[i];
+      if (p.life <= 0) {
+        this.eyeParticleAlphas[i] = 0;
+        this.eyeParticleSizes[i] = 0;
+        continue;
+      }
+      p.life -= dt;
+      if (p.life <= 0) {
+        this.eyeParticleAlphas[i] = 0;
+        this.eyeParticleSizes[i] = 0;
+        continue;
+      }
+      alive++;
+      const drag = Math.exp(-0.7 * dt);
+      p.vx = p.vx * drag + Math.sin(this.time * 2.3 + i) * 0.004 * dt;
+      p.vy = p.vy * drag + 0.002 * dt;
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+      const f = clamp(p.life / p.maxLife, 0, 1);
+      this.eyeParticlePositions[i * 3] = p.x;
+      this.eyeParticlePositions[i * 3 + 1] = p.y;
+      this.eyeParticlePositions[i * 3 + 2] = 0;
+      this.eyeParticleSizes[i] = p.size * (0.4 + 0.6 * f);
+      this.eyeParticleAlphas[i] = Math.sin(Math.PI * f) * 0.85;
+    }
+    this.eyeParticlePoints.visible = alive > 0;
+    if (alive > 0) {
+      (this.eyeParticleGeometry.getAttribute('position') as THREE.BufferAttribute).needsUpdate = true;
+      (this.eyeParticleGeometry.getAttribute('aSize') as THREE.BufferAttribute).needsUpdate = true;
+      (this.eyeParticleGeometry.getAttribute('aAlpha') as THREE.BufferAttribute).needsUpdate = true;
+      (this.eyeParticleGeometry.getAttribute('aColor') as THREE.BufferAttribute).needsUpdate = true;
+    }
+  }
+
   /** Regenerates jagged lightning offsets using fresh randomness (never looped). */
   refreshProceduralDetail(t: number): void {
     if (t - this.lightningSeedTime > 0.045) {
@@ -964,7 +1106,8 @@ export class EffectEngine {
   }
 
   dispose(): void {
-    this.composer.dispose();
+    this.fxComposer.dispose();
+    this.mainComposer.dispose();
     this.renderer.dispose();
     this.videoTexture.dispose();
   }
